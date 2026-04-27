@@ -1,0 +1,239 @@
+version: "3.9"
+
+networks:
+  poc-network:
+    driver: bridge
+
+volumes:
+  db-pedidos-data:
+  db-estoque-data:
+  db-notificacoes-data:
+  rabbitmq-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+
+  # ─── Infrastructure ────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: poc
+      RABBITMQ_DEFAULT_PASS: poc123
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - poc-network
+
+  traefik:
+    image: traefik:v3.0
+    container_name: api-gateway
+    command:
+      - "--api.insecure=true"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--accesslog=true"
+      - "--metrics.prometheus=true"
+      - "--metrics.prometheus.addEntryPointsLabels=true"
+      - "--metrics.prometheus.addServicesLabels=true"
+    ports:
+      - "80:80"
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - poc-network
+
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    networks:
+      - poc-network
+
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: poc123
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/monitoring/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml
+      - ./infra/monitoring/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml
+      - ./infra/monitoring/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      - prometheus
+    networks:
+      - poc-network
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.52
+    container_name: jaeger
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    networks:
+      - poc-network
+
+  # ─── Databases (one per cell) ──────────────────────────────────────
+  db-pedidos:
+    image: postgres:16-alpine
+    container_name: db-pedidos
+    environment:
+      POSTGRES_DB: pedidos
+      POSTGRES_USER: pedidos
+      POSTGRES_PASSWORD: pedidos123
+    ports:
+      - "5433:5432"
+    volumes:
+      - db-pedidos-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pedidos"]
+      interval: 5s
+      retries: 5
+    networks:
+      - poc-network
+
+  db-estoque:
+    image: postgres:16-alpine
+    container_name: db-estoque
+    environment:
+      POSTGRES_DB: estoque
+      POSTGRES_USER: estoque
+      POSTGRES_PASSWORD: estoque123
+    ports:
+      - "5434:5432"
+    volumes:
+      - db-estoque-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U estoque"]
+      interval: 5s
+      retries: 5
+    networks:
+      - poc-network
+
+  db-notificacoes:
+    image: postgres:16-alpine
+    container_name: db-notificacoes
+    environment:
+      POSTGRES_DB: notificacoes
+      POSTGRES_USER: notificacoes
+      POSTGRES_PASSWORD: notif123
+    ports:
+      - "5435:5432"
+    volumes:
+      - db-notificacoes-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notificacoes"]
+      interval: 5s
+      retries: 5
+    networks:
+      - poc-network
+
+  # ─── Cells ─────────────────────────────────────────────────────────
+  cell-pedidos:
+    build: ./cell-pedidos
+    container_name: cell-pedidos
+    environment:
+      DATABASE_URL: postgresql+asyncpg://pedidos:pedidos123@db-pedidos:5432/pedidos
+      RABBITMQ_URL: amqp://poc:poc123@rabbitmq:5672/
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: cell-pedidos
+      CELL_NAME: pedidos
+    depends_on:
+      db-pedidos:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.pedidos.rule=PathPrefix(`/pedidos`)"
+      - "traefik.http.services.pedidos.loadbalancer.server.port=8000"
+    networks:
+      - poc-network
+    restart: unless-stopped
+
+  cell-estoque:
+    build: ./cell-estoque
+    container_name: cell-estoque
+    environment:
+      DATABASE_URL: postgresql+asyncpg://estoque:estoque123@db-estoque:5432/estoque
+      RABBITMQ_URL: amqp://poc:poc123@rabbitmq:5672/
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: cell-estoque
+      CELL_NAME: estoque
+    depends_on:
+      db-estoque:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.estoque.rule=PathPrefix(`/estoque`)"
+      - "traefik.http.services.estoque.loadbalancer.server.port=8000"
+    networks:
+      - poc-network
+    restart: unless-stopped
+
+  cell-notificacoes:
+    build: ./cell-notificacoes
+    container_name: cell-notificacoes
+    environment:
+      DATABASE_URL: postgresql+asyncpg://notificacoes:notif123@db-notificacoes:5432/notificacoes
+      RABBITMQ_URL: amqp://poc:poc123@rabbitmq:5672/
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: cell-notificacoes
+      CELL_NAME: notificacoes
+    depends_on:
+      db-notificacoes:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.notificacoes.rule=PathPrefix(`/notificacoes`)"
+      - "traefik.http.services.notificacoes.loadbalancer.server.port=8000"
+    networks:
+      - poc-network
+    restart: unless-stopped
+
+  # ─── AI Agent ──────────────────────────────────────────────────────
+  agent-mcp:
+    build: ./agent-mcp
+    container_name: agent-mcp
+    environment:
+      RABBITMQ_URL: amqp://poc:poc123@rabbitmq:5672/
+      CELL_PEDIDOS_URL: http://cell-pedidos:8000
+      CELL_ESTOQUE_URL: http://cell-estoque:8000
+      CELL_NOTIFICACOES_URL: http://cell-notificacoes:8000
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      PROMETHEUS_URL: http://prometheus:9090
+    depends_on:
+      - cell-pedidos
+      - cell-estoque
+      - cell-notificacoes
+    ports:
+      - "9000:9000"
+    networks:
+      - poc-network
+    restart: unless-stopped
