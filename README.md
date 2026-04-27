@@ -512,4 +512,4 @@ Para evoluir esta PoC em direção a um ambiente de produção, as próximas eta
 
 ---
 
-*PoC desenvolvida com base no artigo "Como Construir uma Empresa Componível Inteligente" — Rafael Sá Anselmo (2025)*
+*PoC desenvolvida com base no artigo "[Como Construir uma Empresa Componível Inteligente](https://www.linkedin.com/pulse/como-construir-uma-empresa-componível-inteligente-rafael-sá-anselmo-jfmjf/)" — Rafael Sá Anselmo (2025)*
